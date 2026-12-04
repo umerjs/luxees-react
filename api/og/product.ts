@@ -1,3 +1,11 @@
+import { withCache } from "../_lib/cache";
+import {
+  applyRateLimitHeaders,
+  checkRateLimit,
+  getClientIp,
+  RATE_LIMIT_TIERS,
+} from "../_lib/rateLimit";
+
 type VercelRequest = {
   query: Record<string, string | string[] | undefined>;
   headers: Record<string, string | string[] | undefined>;
@@ -134,6 +142,20 @@ const fetchSupabase = async (endpoint: string) => {
 };
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
+  const ip = getClientIp(req.headers ?? {});
+  const rate = await checkRateLimit(
+    `ip:${ip}`,
+    "api:og-product",
+    RATE_LIMIT_TIERS.PUBLIC_READ,
+  );
+  applyRateLimitHeaders((k, v) => res.setHeader(k, v), rate);
+  if (!rate.allowed) {
+    res.setHeader("Content-Type", "application/json");
+    return res
+      .status(429)
+      .send(JSON.stringify({ error: "Too many requests." }));
+  }
+
   const id = (req.query.id as string) || "";
   const ua = String(req.headers["user-agent"] || "");
   const host = String(
@@ -150,15 +172,27 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
 
   try {
-    // 2. PARALLEL FETCH: Only fetch what crawlers actually need to render the card
-    // We dropped 'reviews' because crawlers don't display them, saving massive TTFB time.
-    // We only fetch 1 limit image as a fallback to save DB load.
-    const [productData, imagesData] = await Promise.all([
-      fetchSupabase(`products?id=eq.${encodeURIComponent(id)}&select=*`),
-      fetchSupabase(
-        `product_images?product_id=eq.${encodeURIComponent(id)}&select=image_url&order=position.asc&limit=1`,
-      ),
-    ]);
+    const cached = await withCache(
+      `og:${id}`,
+      async () => {
+        const [productData, imagesData] = await Promise.all([
+          fetchSupabase(`products?id=eq.${encodeURIComponent(id)}&select=*`),
+          fetchSupabase(
+            `product_images?product_id=eq.${encodeURIComponent(id)}&select=image_url&order=position.asc&limit=1`,
+          ),
+        ]);
+        return { productData, imagesData };
+      },
+      {
+        namespace: "og:product",
+        shardKey: id,
+        ttlSeconds: 300,
+        l1TtlSeconds: 60,
+        tags: ["products", `product:${id}`],
+      },
+    );
+    res.setHeader("X-Cache", cached.source.toUpperCase());
+    const { productData, imagesData } = cached.data;
 
     const product =
       Array.isArray(productData) && productData.length > 0

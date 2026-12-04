@@ -60,6 +60,8 @@ service-account.json
 .parcel-cache/
 .turbo/
 .vercel/
+/generated/prisma
+tsconfig.tsbuildinfo
 tsconfig.app.tsbuildinfo
 tsconfig.node.tsbuildinfo
 # =============================================================================
